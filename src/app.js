@@ -377,10 +377,14 @@ const pages = {
       shelfItems = items
       shelfBooks = books
       const text = (b) => (b.isCol ? `${b.title} ${b.members.map((m) => m.title).join(' ')} ${b.authors.join(' ')}` : `${b.title} ${b.name} ${(b.authors || []).join(' ')}`)
-      const langOk = (b) => (b.isCol ? !lang || b.members.some((m) => passLang(localLang(m))) : passLang(localLang(b)))
+      // 看不出語言的書不篩掉（以前選「中文」時，檔名沒標語言的書整個從書櫃消失，像是被刪了）
+      const bookLangOk = (b) => !lang || !localLang(b).lang || localLang(b).lang === lang
+      const langOk = (b) => (b.isCol ? !lang || b.members.some(bookLangOk) : bookLangOk(b))
       // 搜尋時合集裡符合的書也單獨列出來（不然加進合集的書就找不到、點不到它自己的管理視窗）
       const pool = kw ? [...cols, ...books] : items
-      const visible = pool.filter((b) => langOk(b) && (!kw || text(b).toLowerCase().includes(kw)))
+      const matched = pool.filter((b) => !kw || text(b).toLowerCase().includes(kw))
+      const visible = matched.filter(langOk)
+      const hiddenByLang = matched.length - visible.length
       const inGroup = (b, g) => (g === 'all' ? true : g === NO_GROUP ? !groups.of[b.name] : groups.of[b.name] === g)
       const opts = [['all', '全部'], [NO_GROUP, '未分組'], ...groups.list.map((g) => [g, g])]
       tabs.replaceChildren(
@@ -400,11 +404,41 @@ const pages = {
         ),
       )
       const shown = visible.filter((b) => inGroup(b, group))
-      if (!books.length) body.replaceChildren(status('下載資料夾裡還沒有漫畫。在作品頁按「下載 CBZ」，或用「開啟漫畫檔」讀其他 CBZ'))
-      else if (!shown.length) body.replaceChildren(status(kw ? `找不到「${filterInput.value.trim()}」` : lang ? `這裡沒有${LANGS[lang]}的漫畫` : '這個分組還是空的。點書櫃裡的漫畫就能設定分組'))
+      // 被語言篩選、分組藏起來的要講清楚，不然看起來像漫畫不見了
+      const notes = []
+      if (hiddenByLang)
+        notes.push(
+          h(
+            'div',
+            { class: 'shelf-note' },
+            `目前只顯示${LANGS[lang]}，另有 ${hiddenByLang} 本其他語言的漫畫沒顯示`,
+            h('button', { class: 'link-btn', onclick: () => $('#langToggles [data-lang=""]')?.click() }, '顯示全部語言'),
+          ),
+        )
+      if (group !== 'all' && visible.length > shown.length)
+        notes.push(
+          h(
+            'div',
+            { class: 'shelf-note' },
+            `目前只顯示分組「${group === NO_GROUP ? '未分組' : group}」`,
+            h(
+              'button',
+              {
+                class: 'link-btn',
+                onclick: () => {
+                  store.set('libGroup', 'all')
+                  render()
+                },
+              },
+              '顯示全部',
+            ),
+          ),
+        )
+      if (!books.length) body.replaceChildren(status('下載資料夾裡還沒有漫畫。在作品頁按「下載 CBZ」，或用「匯入漫畫」把已經有的 CBZ 放進來'))
+      else if (!shown.length) body.replaceChildren(...notes, status(kw ? `找不到「${filterInput.value.trim()}」` : lang ? `這裡沒有${LANGS[lang]}的漫畫` : '這個分組還是空的。點書櫃裡的漫畫就能設定分組'))
       else {
         grid.replaceChildren(...shown.map((b) => (b.isCol ? collectionCard(b, load) : selecting ? pickCard(b) : localCard(b, load))))
-        body.replaceChildren(grid)
+        body.replaceChildren(...notes, grid)
       }
       renderSelectBar()
     }
@@ -470,11 +504,48 @@ const pages = {
         ),
       )
     }
+    // 下載過、但檔案已經不在的漫畫（例如手動更新時把程式資料夾整個刪掉），提示到下載頁重新下載或匯入
+    const missingBox = h('div')
+    const checkMissing = async () => {
+      const done = dl.allJobs().filter((j) => j.status === 'done' && j.file)
+      const ok = await window.hub.lib.exists(done.map((j) => j.file))
+      const n = ok.filter((x) => !x).length
+      if (currentNav !== 'library') return
+      missingBox.replaceChildren(
+        n
+          ? h(
+              'div',
+              { class: 'shelf-note warn' },
+              `有 ${n} 本下載過的漫畫找不到檔案了（被刪除、搬走，或更新時程式資料夾被整個換掉）。`,
+              h('button', { class: 'link-btn', onclick: () => pages.downloads() }, '到下載頁查看 / 重新下載'),
+              h('button', { class: 'link-btn', onclick: () => importDialog(load) }, '匯入漫畫'),
+            )
+          : '',
+      )
+    }
     const load = async () => {
       const list = await window.hub.lib.list()
       if (currentNav !== 'library') return
       books = [...openedBooks.filter((b) => !list.some((x) => x.id === b.id)), ...list]
       render()
+      checkMissing()
+    }
+    // 把 CBZ / ZIP（或整個資料夾）拖進書櫃 = 匯入
+    view.ondragover = (e) => {
+      if (currentNav !== 'library' || !e.dataTransfer.types.includes('Files')) return
+      e.preventDefault()
+      view.classList.add('drop-target')
+    }
+    view.ondragleave = (e) => {
+      if (!view.contains(e.relatedTarget)) view.classList.remove('drop-target')
+    }
+    view.ondrop = async (e) => {
+      view.classList.remove('drop-target')
+      if (currentNav !== 'library' || !e.dataTransfer.files.length) return
+      e.preventDefault()
+      const paths = [...e.dataTransfer.files].map((f) => window.hub.lib.pathOf(f)).filter(Boolean)
+      if (!paths.length) return toast('拖進來的不是檔案或資料夾')
+      runImport(null, paths, load)
     }
     filterInput.oninput = render
     // 下載完成時自動重新整理，新下載的書馬上出現
@@ -526,10 +597,12 @@ const pages = {
           },
           '開啟漫畫檔…',
         ),
+        h('button', { class: 'more', title: '把已經有的 CBZ / ZIP 複製到下載資料夾，放進書櫃（也可以直接把檔案拖進書櫃）', onclick: () => importDialog(load) }, '匯入漫畫…'),
         h('button', { class: 'more', onclick: () => window.hub.dl.openDir() }, '開啟資料夾'),
         h('button', { class: 'more', title: '匯出成備份檔，電腦重灌後可以還原', onclick: () => backupPopup(load) }, '備份 / 還原'),
         ),
       ),
+      missingBox,
       tabs,
       selectBar,
       body,
@@ -587,6 +660,17 @@ const pages = {
         ),
       )
     }
+    // 下載完成、但檔案已經不在了的（被刪掉、搬走、程式資料夾整個換掉）
+    let missing = new Set()
+    const checkMissing = async () => {
+      const done = dl.allJobs().filter((j) => j.status === 'done' && j.file)
+      const ok = await window.hub.lib.exists(done.map((j) => j.file))
+      const next = new Set(done.filter((_, i) => !ok[i]).map((j) => j.key))
+      if ([...next].join() !== [...missing].join()) {
+        missing = next
+        render()
+      }
+    }
     const render = () => {
       if (currentNav !== 'downloads') return off()
       const jobs = dl.allJobs()
@@ -599,20 +683,22 @@ const pages = {
           if ((j.status === 'error' || j.status === 'canceled') && j.d) btns.push(h('button', { class: 'btn', onclick: () => dl.retry(j.key) }, '重試'))
           // 重開程式後的失敗紀錄沒有作品資料，開作品頁重新下載
           else if (j.status === 'error') btns.push(h('button', { class: 'btn', onclick: () => openDetail({ site: j.site, id: j.id, title: j.title, cover: j.cover }) }, '開作品頁'))
-          if (j.status === 'done' && j.file) {
+          const gone = j.status === 'done' && missing.has(j.key)
+          if (gone) btns.push(h('button', { class: 'btn primary', title: '到作品頁重新下載', onclick: () => openDetail({ site: j.site, id: j.id, title: j.title, cover: j.cover }) }, '重新下載'))
+          else if (j.status === 'done' && j.file) {
             btns.push(h('button', { class: 'btn primary', onclick: () => openLocalFile(j.file) }, '閱讀'))
             btns.push(h('button', { class: 'btn', onclick: () => window.hub.dl.show(j.file) }, '在資料夾顯示'))
           }
           return h(
             'div',
-            { class: `dl-item ${j.status}` },
+            { class: `dl-item ${gone ? 'error' : j.status}`, title: gone ? j.file : '' },
             h('img', { src: j.cover || '', alt: '', onerror: (e) => (e.target.style.visibility = 'hidden'), onclick: () => openDetail({ site: j.site, id: j.id, title: j.title, cover: j.cover }) }),
             h(
               'div',
               { class: 'dl-body' },
               h('div', { class: 'dl-title' }, badge(j.site, true), ' ', j.title, j.chapterTitle ? h('span', { class: 'dl-ch' }, `　${j.chapterTitle}`) : null),
               h('div', { class: 'dl-bar' }, h('div', { style: `width:${pct}%` })),
-              h('div', { class: 'dl-st' }, statusText(j)),
+              h('div', { class: 'dl-st' }, gone ? '檔案不見了（被刪除、搬走，或程式資料夾被整個換掉），可以重新下載或用書櫃的「匯入漫畫」放回來' : statusText(j)),
             ),
             h('div', { class: 'dl-btns' }, btns),
           )
@@ -627,6 +713,7 @@ const pages = {
       if (n !== doneCount) {
         doneCount = n
         renderFolder()
+        checkMissing()
       }
     })
     view.replaceChildren(
@@ -654,6 +741,7 @@ const pages = {
     )
     render()
     renderFolder()
+    checkMissing()
   },
 
   account() {
@@ -1681,6 +1769,57 @@ function collectionPopup(item, reload) {
   detailToken++
   detailEl.replaceChildren(box)
   detailEl.classList.remove('hidden')
+}
+
+// 檔案拖到書櫃以外的地方時，不要讓視窗跑去打開那個檔案
+document.addEventListener('dragover', (e) => e.preventDefault())
+document.addEventListener('drop', (e) => e.preventDefault())
+
+/** 匯入漫畫視窗：選檔案或資料夾，複製到下載資料夾 */
+function importDialog(reload) {
+  const result = h('div', { class: 'backup-result' })
+  const box = h(
+    'div',
+    { class: 'detail-box col-dialog' },
+    h('button', { class: 'close', onclick: closeDetail, title: '關閉 (Esc)' }, '×'),
+    h('h2', {}, '匯入漫畫'),
+    h(
+      'p',
+      { class: 'hint-inline' },
+      '把已經下載好的 CBZ / ZIP 複製到下載資料夾，放進書櫃（原本的檔案不會動）。選資料夾會連子資料夾裡的漫畫一起匯入；也可以直接把檔案或資料夾拖進書櫃。',
+    ),
+    h(
+      'div',
+      { class: 'actions' },
+      h('button', { class: 'btn primary', onclick: () => runImport('files', null, reload, result) }, '選擇漫畫檔…'),
+      h('button', { class: 'btn', onclick: () => runImport('folder', null, reload, result) }, '選擇資料夾…'),
+    ),
+    result,
+  )
+  detailToken++
+  detailEl.replaceChildren(box)
+  detailEl.classList.remove('hidden')
+}
+
+/** 執行匯入並顯示結果（resultEl 沒給 = 拖曳匯入，結果開成視窗） */
+async function runImport(mode, paths, reload, resultEl) {
+  if (!resultEl) {
+    importDialog(reload)
+    resultEl = detailEl.querySelector('.backup-result')
+  }
+  resultEl.replaceChildren(loading())
+  const r = await window.hub.lib.import(mode, paths)
+  if (r.canceled) return resultEl.replaceChildren()
+  if (!r.ok) return resultEl.replaceChildren(status(`匯入失敗：${r.error || ''}`, true))
+  resultEl.replaceChildren(
+    h('p', {}, r.found ? `找到 ${r.found} 個檔案，匯入 ${r.imported.length} 本` : '沒有找到 CBZ / ZIP 檔'),
+    r.imported.length ? h('p', { class: 'hint-inline' }, `已複製到：${r.dir}`) : null,
+    r.skipped.length ? h('div', { class: 'hint-inline' }, `沒有匯入的 ${r.skipped.length} 個：`, h('ul', {}, r.skipped.slice(0, 30).map((s) => h('li', {}, `${s.name}：${s.reason}`)))) : null,
+  )
+  if (r.imported.length) {
+    toast(`已匯入 ${r.imported.length} 本漫畫`)
+    reload?.()
+  }
 }
 
 /** 書櫃備份 / 還原視窗：匯出成 JSON、從 JSON（或程式自動備份）還原、加入放漫畫的資料夾 */

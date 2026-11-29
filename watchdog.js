@@ -107,11 +107,57 @@ const KEEP_FILES = new Set([
   'Local State',
 ])
 
-/** 把 userData 裡 Chromium 的資料清掉（保留 ComicHub 的資料、各站登入 cookie、還沒搬家的舊版 localStorage） */
+/** 修復時絕對不碰的資料夾：程式資料夾不能寫時，漫畫和備份會放在 userData 的這兩個資料夾（見 paths.js） */
+const KEEP_DIRS = new Set(['downloads', 'backup'])
+
+/** 使用者的漫畫資料夾（下載資料夾、書櫃記得的資料夾），清理時不能刪到它們或它們的上層 */
+function comicDirs(ud) {
+  const dirs = []
+  const read = (n) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(ud, n), 'utf8'))
+    } catch {
+      return {}
+    }
+  }
+  if (read('downloads.json').dir) dirs.push(read('downloads.json').dir)
+  dirs.push(...(read('library.json').dirs || []), ...(read('library.json').files || []).map((f) => path.dirname(f)))
+  return dirs.map((d) => path.resolve(String(d)).toLowerCase())
+}
+
+/** 資料夾裡（含子資料夾）有沒有漫畫檔 */
+function hasComics(p, depth = 0) {
+  let list = []
+  try {
+    if (!fs.statSync(p).isDirectory()) return /\.(cbz|zip|part)$/i.test(p)
+    list = fs.readdirSync(p, { withFileTypes: true })
+  } catch {
+    return false
+  }
+  for (const e of list) {
+    if (e.isFile() && /\.(cbz|zip|part)$/i.test(e.name)) return true
+    if (e.isDirectory() && depth < 8 && hasComics(path.join(p, e.name), depth + 1)) return true
+  }
+  return false
+}
+
+/**
+ * 把 userData 裡 Chromium 的資料清掉（保留 ComicHub 的資料、各站登入 cookie、還沒搬家的舊版 localStorage）。
+ * v1.0.29 以前會連 userData\downloads（程式資料夾不能寫時的漫畫位置）一起刪掉 → 使用者回報「下載的漫畫有時會不見」：
+ * 上次沒成功開起來（開到一半關掉、當機、關機）下次啟動就會清一次。現在漫畫、備份、任何含漫畫檔的資料夾都不碰。
+ */
 function deepClean(why) {
   const ud = app.getPath('userData')
   const removed = []
+  const protect = comicDirs(ud)
+  const kept = []
   const rm = (p) => {
+    const key = path.resolve(p).toLowerCase()
+    // 是漫畫資料夾、或漫畫資料夾在它裡面、或裡面有漫畫檔 → 留著
+    if (protect.some((d) => d === key || d.startsWith(key + path.sep)) || hasComics(p)) {
+      kept.push(path.relative(ud, p))
+      return
+    }
     try {
       fs.rmSync(p, { recursive: true, force: true })
       removed.push(path.relative(ud, p))
@@ -127,7 +173,7 @@ function deepClean(why) {
   } catch {}
   for (const n of names) {
     // 「停用-」開頭的是自動放在一旁的舊資料，要留給使用者 / 回報用
-    if (KEEP_FILES.has(n) || n.includes('.停用-')) continue
+    if (KEEP_FILES.has(n) || KEEP_DIRS.has(n.toLowerCase()) || n.includes('.停用-')) continue
     // 各站的登入在 Partitions\<站>\Network（Cookies），其他都可以清
     if (n === 'Partitions') {
       let parts = []
@@ -147,7 +193,7 @@ function deepClean(why) {
     if (n === 'Local Storage' && !migrated) continue
     rm(path.join(ud, n))
   }
-  log(`repair (${why}): removed ${removed.length} items: ${removed.slice(0, 30).join(', ')}`)
+  log(`repair (${why}): removed ${removed.length} items: ${removed.slice(0, 30).join(', ')}${kept.length ? ` | kept (comics inside): ${kept.join(', ')}` : ''}`)
 }
 
 /**

@@ -26,12 +26,12 @@
 | `main.js` | 主視窗、IPC、圖片 Referer、登入視窗（各站自己的登入頁）、單一執行鎖、啟動前清快取 |
 | `fetcher.js` | 各站網路請求。每站一個 partition（`persist:nh` 等，cookie 互不干擾）；Cloudflare 驗證頁改用隱藏視窗載入；站名 / 網址以 **Base64** 存；登入狀態判斷、保持登入、帳號名稱（`accounts.json`）、JM 記住密碼自動重新登入 |
 | `downloads.js` | 下載資料夾設定、CBZ（STORE zip）寫入器、`ComicInfo.xml` |
-| `library.js` | 書櫃：讀 CBZ/ZIP（STORE + DEFLATE，不支援 ZIP64），`cbz://book/<id>/<index>` 自訂協定提供圖片，`library.json` 記住用過的資料夾和外部檔案 |
+| `library.js` | 書櫃：讀 CBZ/ZIP（STORE + DEFLATE，不支援 ZIP64），`cbz://book/<id>/<index>` 自訂協定提供圖片，`library.json` 記住用過的資料夾和外部檔案；匯入漫畫（複製到下載資料夾） |
 | `state.js` | 程式資料存檔 `state.json`（主程序寫檔，原子寫入 + `.bak`），備份到程式資料夾 `backup/` |
 | `paths.js` | 資料預設位置：程式資料夾（打包版 = `ComicHub.exe` 所在；開發 = 專案資料夾），不能寫入時退回 userData |
 | `backup.js` | 書櫃備份 / 還原（匯出 JSON、從 JSON 或自動備份還原、加入漫畫資料夾） |
 | `updater.js` | 程式內更新（下載、解壓、`update.ps1` 覆蓋） |
-| `watchdog.js` | 啟動自我檢查 / 自動修復 / `startup.log` |
+| `watchdog.js` | 啟動自我檢查 / 自動修復 / `startup.log`（清理時絕不刪漫畫、備份資料夾） |
 | `preload.js` | `window.hub`（給頁面用的 IPC 介面）、`window.updater` |
 | `pack.js` | 本機打包 Windows 版（`npm run pack` → `dist/ComicHub-win32-x64`） |
 
@@ -105,7 +105,7 @@ git grep -i -E "<四個站的英文名、網域、中文站名>" -- . ':!package
 3. 還是不行 → 把 `state.json` 和備份改名成 `*.停用-<時間>.json`（**不刪**），用空白資料重開，畫面上方說明
 4. 還是不行 → 顯示說明頁（附重新下載網址）
 
-另外：每次啟動放 `starting.flag`，載好才拿掉；下次啟動還在 → 清掉 userData 裡 Chromium 的資料（保留 ComicHub 的檔案、`Local State`、各站 `Network`）。帳號頁「修復程式」= 手動觸發同樣的清理。
+另外：每次啟動放 `starting.flag`，載好才拿掉；下次啟動還在 → 清掉 userData 裡 Chromium 的資料（保留 ComicHub 的檔案、`Local State`、各站 `Network`、`downloads`、`backup`、任何含漫畫檔的資料夾）。帳號頁「修復程式」= 手動觸發同樣的清理。
 畫面上的錯誤用 `console-message`（level ≥ 3）記到 `startup.log`（preload 在隔離環境收不到頁面錯誤）。
 
 ---
@@ -228,3 +228,19 @@ git grep -i -E "<四個站的英文名、網域、中文站名>" -- . ':!package
     5. 頁面 `location.reload()` 讀新資料
   - 合集、分組、進度都用檔名對應，漫畫換資料夾也對得起來。
   - 「加入漫畫資料夾」：重灌後漫畫放在別處時，把資料夾加進書櫃（`library.remember('dirs')`）。
+
+### v1.0.29（2026-11-29）修正下載的漫畫會不見、新增匯入漫畫
+- **下載的漫畫有時會不見（真正原因）**：`watchdog.deepClean` 的邏輯是「userData 裡除了 `KEEP_FILES` 都刪」。程式資料夾不能寫時（`paths.root()` 退回 userData），漫畫在 `%APPDATA%\ComicHub\downloads`、備份在 `backup`，使用者自選的下載資料夾也可能在 userData 裡面。只要上次沒成功開起來（開到一半關掉、當機、關機時 `starting.flag` 還在），或按了「修復程式」，下次啟動就把這些資料夾整個 `rmSync` 掉（不進資源回收筒，救不回來）。
+  - 用舊版 watchdog 重現過：`downloads`、`backup`、自選資料夾全部被刪。
+  - 修：`KEEP_DIRS`（downloads、backup）一律不碰。另外刪之前檢查：是 `downloads.json` / `library.json` 記的漫畫資料夾或它們的上層，或裡面（含子資料夾，最多 8 層）有 `.cbz/.zip/.part`，就留著。留下的寫進 startup.log（`kept (comics inside): …`）。
+- **書櫃語言篩選把書藏起來**：上方選「中文」時，檔名看不出語言的書（大部分 JM 下載的都是）整個不顯示，看起來像不見了。改成看不出語言的書一律顯示；被篩掉的顯示「另有 N 本其他語言的漫畫沒顯示」和「顯示全部語言」。選了某個分組時也提示「目前只顯示分組…」。
+- **檔案不見時提示**：新增 IPC `lib:exists`。
+  - 書櫃頂端：下載紀錄裡的檔案不在了就提示「有 N 本下載過的漫畫找不到檔案」，附「到下載頁」「匯入漫畫」。
+  - 下載頁：那筆改成「檔案不見了」和「重新下載」（開作品頁）。
+  - 常見情境：手動更新時把程式資料夾整個刪掉（漫畫預設在程式資料夾的 `downloads`）；README 加了「手動更新要保留 downloads、backup」。
+- **匯入漫畫**：書櫃「匯入漫畫…」（選檔案 / 選資料夾，資料夾含子資料夾 6 層），或把檔案 / 資料夾直接拖進書櫃。
+  - 新增 IPC `lib:import`（`library.importBooks`）：**複製**到下載資料夾，原檔不動；先寫 `.part` 再改名。
+  - 打不開或沒有圖片的不匯入。同名同大小當作已經有了；同名不同大小改名「名稱 (2)」。已經在下載資料夾裡的略過。
+  - 拖曳用 `webUtils.getPathForFile`（Electron 32 起 `File.path` 沒了，preload 提供 `hub.lib.pathOf`）。`document` 的 dragover / drop 一律 preventDefault，不然檔案拖到別處視窗會跑去開那個檔案。
+  - 跟「開啟漫畫檔…」的差別：開啟只記住檔案位置（不複製），匯入是放進下載資料夾，之後跟著下載資料夾一起管理。
+- 測試：自己產生小 CBZ（`mkcbz`），視窗隱藏靜音。測了清理保留漫畫 / 舊版會刪、語言提示、找不到檔案提示、匯入（子資料夾、壞檔、重複、改名、原檔不動、沒有殘留 .part）、下載頁標示。隱藏視窗沒辦法截圖，改用讀 DOM 檢查。

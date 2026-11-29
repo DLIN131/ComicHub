@@ -1,5 +1,5 @@
 // 頁面不能直接碰網路 session 和視窗，透過這裡呼叫主程序
-const { contextBridge, ipcRenderer } = require('electron')
+const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
 contextBridge.exposeInMainWorld('updater', {
   supported: () => ipcRenderer.invoke('update:supported'),
@@ -59,5 +59,9 @@ contextBridge.exposeInMainWorld('hub', {
     trash: (file) => ipcRenderer.invoke('lib:trash', file),
     forget: (file) => ipcRenderer.invoke('lib:forget', file),
     external: (file) => ipcRenderer.invoke('lib:external', file),
+    exists: (files) => ipcRenderer.invoke('lib:exists', files),
+    import: (mode, paths) => ipcRenderer.invoke('lib:import', mode, paths),
+    // 拖曳進來的檔案拿實際路徑（Electron 32 起 File.path 拿掉了）
+    pathOf: (file) => webUtils.getPathForFile(file),
   },
 })

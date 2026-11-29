@@ -1,5 +1,5 @@
 // 本機書櫃：讀下載資料夾裡的 .cbz，透過 cbz:// 協定把圖片給頁面看（不需要網路）
-const { app, dialog, ipcMain, protocol, shell } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, protocol, shell } = require('electron')
 const crypto = require('crypto')
 const fs = require('fs')
 const path = require('path')
@@ -270,9 +270,100 @@ function setup(getDir) {
     return { ok: true }
   })
   ipcMain.handle('lib:external', (_e, file) => !loadIndex().dirs.some((d) => samePath(path.dirname(file), d)))
+  // 哪些檔案還在（下載紀錄裡的檔案被刪掉、程式資料夾被整個換掉時，提示使用者）
+  ipcMain.handle('lib:exists', (_e, files) => (Array.isArray(files) ? files.map((f) => !!f && fs.existsSync(f)) : []))
+  // 匯入：mode = 'files' / 'folder' 開選擇視窗，或直接給路徑（拖曳進來的檔案 / 資料夾）
+  ipcMain.handle('lib:import', async (e, mode, given) => {
+    let picked = Array.isArray(given) ? given : []
+    if (!picked.length) {
+      const win = BrowserWindow.fromWebContents(e.sender)
+      const r = await dialog.showOpenDialog(win, {
+        title: mode === 'folder' ? '選擇要匯入的資料夾（含子資料夾裡的 CBZ）' : '選擇要匯入的漫畫檔',
+        properties: mode === 'folder' ? ['openDirectory', 'multiSelections'] : ['openFile', 'multiSelections'],
+        filters: mode === 'folder' ? undefined : [{ name: '漫畫壓縮檔', extensions: ['cbz', 'zip'] }],
+      })
+      if (r.canceled) return { ok: false, canceled: true }
+      picked = r.filePaths
+    }
+    return importBooks(picked, getDir())
+  })
+}
+
+/** 資料夾（含子資料夾）裡的 cbz / zip */
+async function findComics(dir, depth = 0, out = []) {
+  let list = []
+  try {
+    list = await fs.promises.readdir(dir, { withFileTypes: true })
+  } catch {
+    return out
+  }
+  for (const e of list) {
+    const p = path.join(dir, e.name)
+    if (e.isFile() && /\.(cbz|zip)$/i.test(e.name)) out.push(p)
+    else if (e.isDirectory() && depth < 6) await findComics(p, depth + 1, out)
+  }
+  return out
+}
+
+/**
+ * 匯入：把已經有的 CBZ / ZIP「複製」到下載資料夾（原檔不動），之後就跟程式下載的一樣：
+ * 會跟著下載資料夾一起備份、刪除、分組。打不開或沒有圖片的檔案不匯入。
+ * 同名檔：大小一樣當作已經有了（略過）；不一樣就另取名「名稱 (2)」。
+ */
+async function importBooks(paths, destDir) {
+  const files = []
+  for (const p of paths) {
+    try {
+      if ((await fs.promises.stat(p)).isDirectory()) files.push(...(await findComics(p)))
+      else if (/\.(cbz|zip)$/i.test(p)) files.push(p)
+    } catch {}
+  }
+  await fs.promises.mkdir(destDir, { recursive: true })
+  const imported = []
+  const skipped = []
+  for (const src of files) {
+    const base = path.basename(src)
+    if (samePath(path.dirname(src), destDir)) {
+      skipped.push({ name: base, reason: '已經在下載資料夾裡' })
+      continue
+    }
+    try {
+      const entries = await readDirectory(src)
+      if (!entries.some((x) => IMAGE.test(x.name))) throw new Error('裡面沒有圖片')
+    } catch (err) {
+      skipped.push({ name: base, reason: err.message })
+      continue
+    }
+    const size = (await fs.promises.stat(src)).size
+    const stem = base.replace(/\.(cbz|zip)$/i, '')
+    let dest = path.join(destDir, `${stem}.cbz`)
+    let n = 2
+    let same = false
+    while (fs.existsSync(dest)) {
+      if ((await fs.promises.stat(dest)).size === size) {
+        same = true
+        break
+      }
+      dest = path.join(destDir, `${stem} (${n++}).cbz`)
+    }
+    if (same) {
+      skipped.push({ name: base, reason: '書櫃裡已經有同一本' })
+      continue
+    }
+    try {
+      // 先複製成暫存檔再改名，複製到一半失敗不會留下壞掉的檔案
+      await fs.promises.copyFile(src, dest + '.part')
+      await fs.promises.rename(dest + '.part', dest)
+      imported.push(dest)
+    } catch (err) {
+      await fs.promises.rm(dest + '.part', { force: true }).catch(() => {})
+      skipped.push({ name: base, reason: err.message })
+    }
+  }
+  return { ok: true, found: files.length, imported, skipped, dir: destDir }
 }
 
 /** 備份用：書櫃記得的資料夾和個別檔案 */
 const indexSnapshot = () => ({ dirs: [...loadIndex().dirs], files: [...loadIndex().files] })
 
-module.exports = { setup, remember, indexSnapshot }
+module.exports = { setup, remember, indexSnapshot, importBooks }

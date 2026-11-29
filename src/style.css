@@ -1299,3 +1299,29 @@ body {
 .backup-result p {
   margin: 4px 0 8px;
 }
+
+/* 書櫃提示：被篩選藏起來的、找不到檔案的 */
+.shelf-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--panel2);
+  color: var(--dim);
+  font-size: 13px;
+}
+.shelf-note.warn {
+  color: #ffcf7a;
+}
+/* 拖檔案進書櫃 */
+#view.drop-target {
+  outline: 2px dashed var(--accent);
+  outline-offset: -8px;
+}
+.backup-result ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
